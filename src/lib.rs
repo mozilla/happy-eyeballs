@@ -214,6 +214,7 @@ impl DnsResult {
             Self::A(Ok(v)) => !v.is_empty(),
             Self::Https(Ok(infos)) => infos
                 .iter()
+                .filter(|i| !i.is_alias_mode())
                 .any(|i| !i.ipv4_hints.is_empty() || !i.ipv6_hints.is_empty()),
             _ => false,
         }
@@ -359,9 +360,21 @@ pub enum DnsRecordType {
     A,
 }
 
+/// The `SvcPriority` of an `AliasMode` record.
+///
+/// > When SvcPriority is 0, the SVCB record is in AliasMode (Section 2.4.2).
+/// > Otherwise, it is in ServiceMode (Section 2.4.3).
+///
+/// <https://www.rfc-editor.org/rfc/rfc9460#section-2.4.1>
+const ALIAS_MODE_PRIORITY: u16 = 0;
+
 /// Service information from HTTPS records
 #[derive(Clone, PartialEq, Eq)]
 pub struct ServiceInfo {
+    /// The record's `SvcPriority`, which also selects its mode: 0 is
+    /// `AliasMode`, anything else is `ServiceMode`. Only a `ServiceMode` record
+    /// describes a service, so an `AliasMode` record contributes no endpoint, no
+    /// ALPN, no ECH config and no address to resolve.
     pub priority: u16,
     pub target_name: TargetName,
     pub alpn_http_versions: HashSet<HttpVersion>,
@@ -400,6 +413,22 @@ impl Debug for ServiceInfo {
 }
 
 impl ServiceInfo {
+    /// Whether this record is in `AliasMode`, i.e. it redirects the query name
+    /// rather than describing a service. Its `SvcParams` carry no meaning:
+    ///
+    /// > In AliasMode, recipients MUST ignore any SvcParams that are present.
+    ///
+    /// <https://www.rfc-editor.org/rfc/rfc9460#section-2.4.2>
+    ///
+    /// Following the alias restarts resolution at the target name (RFC 9460
+    /// Section 3, step 3), which the resolver does, so this crate only ever
+    /// sees the answer for the original name. An `AliasMode` record that
+    /// reaches it therefore yields no ALPN, no ECH config, no IP hint, no port
+    /// and no target name to resolve.
+    const fn is_alias_mode(&self) -> bool {
+        self.priority == ALIAS_MODE_PRIORITY
+    }
+
     fn flatten_into_endpoints(
         &self,
         port: u16,
@@ -1832,7 +1861,11 @@ impl HappyEyeballs {
         )
     }
 
-    /// `ServiceInfos` from all completed HTTPS responses.
+    /// `ServiceMode` `ServiceInfos` from all completed HTTPS responses.
+    ///
+    /// `AliasMode` records are skipped, so nothing downstream can take an ALPN,
+    /// an ECH config, an IP hint, a port or a target name from one. See
+    /// [`ServiceInfo::is_alias_mode`].
     fn completed_service_infos(&self) -> impl Iterator<Item = &ServiceInfo> {
         self.dns_queries
             .iter()
@@ -1844,6 +1877,7 @@ impl HappyEyeballs {
                 _ => None,
             })
             .flatten()
+            .filter(|i| !i.is_alias_mode())
     }
 
     fn any_ech(&self) -> bool {

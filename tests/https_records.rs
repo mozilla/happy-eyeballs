@@ -10,7 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use happy_eyeballs::{
     AltSvc, CONNECTION_ATTEMPT_DELAY, ConnectionAttemptHttpVersions, ConnectionResult,
     DnsRecordType, DnsResult, EchConfig, FailureReason, HttpVersion, Id, Input, IpPreference,
-    NetworkConfig, Output,
+    NetworkConfig, Output, RESOLUTION_DELAY,
 };
 
 #[test]
@@ -1542,5 +1542,167 @@ fn rfc_multi_cdn_target_names_resolved_and_attempted() {
             out_attempt_v4_h1_h2(Id::from(12)),
         ],
         &mut now,
+    );
+}
+
+/// A record whose `SvcPriority` is 0 is in `AliasMode`, not `ServiceMode`:
+///
+/// > When SvcPriority is 0, the SVCB record is in AliasMode (Section 2.4.2).
+/// > Otherwise, it is in ServiceMode (Section 2.4.3).
+///
+/// <https://www.rfc-editor.org/rfc/rfc9460#section-2.4.1>
+///
+/// so none of its `SvcParams` describe this service:
+///
+/// > In AliasMode, recipients MUST ignore any SvcParams that are present.
+///
+/// <https://www.rfc-editor.org/rfc/rfc9460#section-2.4.2>
+///
+/// Reading them as service information hands such a record the whole race:
+/// priority 0 sorts ahead of every `ServiceMode` record, its `ech` makes every
+/// record without one (and the origin fallback) look like an ECH downgrade and
+/// drops them, and its `ipv6hint` becomes the single endpoint attempted,
+/// carrying its ECH config.
+///
+/// ```dns
+/// example.com  HTTPS 0 svc1.example.com. alpn="h3" ech="..." ipv6hint=2001:db8::2
+/// example.com  HTTPS 1 example.com       alpn="h3,h2"
+/// example.com  AAAA  2001:db8::1
+/// example.com  A     192.0.2.1
+/// ```
+///
+/// Expected attempts:
+///   `AliasMode`  bucket: none (no endpoint, and svc1 is never resolved)
+///   priority-1   bucket: `V6:H3`, `V4:H3`, `V6:H2`, `V4:H2`
+///   fallback     bucket: `V6:H2OrH1`, `V4:H2OrH1`
+#[test]
+fn alias_mode_record_svc_params_ignored() {
+    let (mut now, mut he) = setup();
+
+    expect_initial_dns_queries(&mut he, now);
+    he.input(
+        Input::DnsResult {
+            id: Id::from(0),
+            result: DnsResult::Https(Ok(vec![
+                service_info(0, SVC1, &[HttpVersion::H3])
+                    .ech()
+                    .ipv6_hints(vec![V6_ADDR_2]),
+                service_info(1, HOSTNAME, &[HttpVersion::H3, HttpVersion::H2]),
+            ])),
+            stale: false,
+        },
+        now,
+    );
+    // No attempt to the AliasMode record's hint and no A/AAAA query for its
+    // target name: just the resolution delay while the origin's A and AAAA are
+    // outstanding.
+    he.expect(out_resolution_delay(), now);
+    he.input(in_dns_aaaa_positive(Id::from(1)), now);
+    he.input(in_dns_a_positive(Id::from(2)), now);
+
+    he.expect_connection_attempts(
+        [
+            // priority-1 record: alpn="h3,h2" over the origin's addresses, and
+            // no ECH, since the AliasMode record's `ech` is not this service's.
+            out_attempt_v6_h3(Id::from(3)),
+            out_attempt_v4_h3(Id::from(4)),
+            out_attempt_v6_h2(Id::from(5)),
+            out_attempt_v4_h2(Id::from(6)),
+            // origin fallback, no longer suppressed
+            out_attempt_v6_h1_h2(Id::from(7)),
+            out_attempt_v4_h1_h2(Id::from(8)),
+        ],
+        &mut now,
+    );
+}
+
+/// An answer holding nothing but an `AliasMode` record carries no service
+/// information at all, so it behaves like an answer with no record: the origin
+/// is attempted over the default H2/H1.
+///
+/// Following the alias restarts resolution at the target name (RFC 9460 Section
+/// 3, step 3) and is the resolver's job, so the only endpoint left is the origin
+/// one that the same section asks `SVCB`-optional clients to keep.
+///
+/// ```dns
+/// example.com  HTTPS 0 svc1.example.com. alpn="h3" ech="..." ipv6hint=2001:db8::2
+/// example.com  AAAA  2001:db8::1
+/// example.com  A     192.0.2.1
+/// ```
+#[test]
+fn alias_mode_record_alone_falls_back_to_origin() {
+    let (mut now, mut he) = setup();
+
+    expect_initial_dns_queries(&mut he, now);
+    he.input(
+        Input::DnsResult {
+            id: Id::from(0),
+            result: DnsResult::Https(Ok(vec![
+                service_info(0, SVC1, &[HttpVersion::H3])
+                    .ech()
+                    .ipv6_hints(vec![V6_ADDR_2]),
+            ])),
+            stale: false,
+        },
+        now,
+    );
+    he.expect(out_resolution_delay(), now);
+    he.input(in_dns_aaaa_positive(Id::from(1)), now);
+    he.input(in_dns_a_positive(Id::from(2)), now);
+
+    he.expect_connection_attempts(
+        [
+            out_attempt_v6_h1_h2(Id::from(3)),
+            out_attempt_v4_h1_h2(Id::from(4)),
+        ],
+        &mut now,
+    );
+}
+
+/// An `AliasMode` record's IP hints are not a positive address answer either,
+/// so they do not end the resolution delay. The alt-svc IP literal below needs
+/// no DNS, so it is attempted the moment the state machine decides to move on,
+/// which makes that decision observable.
+///
+/// ```dns
+/// example.com  HTTPS 0 svc1.example.com. alpn="h3" ipv6hint=2001:db8::2
+/// ```
+/// Alt-svc: h3 at 192.0.2.2
+#[test]
+fn alias_mode_hints_are_not_a_positive_address_answer() {
+    let config = NetworkConfig {
+        alt_svc: vec![AltSvc {
+            host: Some(V4_ADDR_2.to_string()),
+            port: None,
+            http_version: HttpVersion::H3,
+        }],
+        ..NetworkConfig::default()
+    };
+    let (now, mut he) = setup_with_config(config);
+
+    expect_initial_dns_queries(&mut he, now);
+    he.input(
+        Input::DnsResult {
+            id: Id::from(0),
+            result: DnsResult::Https(Ok(vec![
+                service_info(0, SVC1, &[HttpVersion::H3]).ipv6_hints(vec![V6_ADDR_2]),
+            ])),
+            stale: false,
+        },
+        now,
+    );
+    he.expect(out_resolution_delay(), now);
+
+    // The delay expires with no address answer received, so there is nothing to
+    // attempt yet.
+    let now = now + RESOLUTION_DELAY;
+    he.expect_idle(now);
+
+    // The origin's AAAA is the first real address answer, and only then does
+    // the race start.
+    he.input(in_dns_aaaa_positive(Id::from(1)), now);
+    he.expect(
+        attempt(Id::from(3), V4_ADDR_2, ConnectionAttemptHttpVersions::H3),
+        now,
     );
 }
