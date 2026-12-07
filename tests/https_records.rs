@@ -1,23 +1,25 @@
-/// Tests for HTTPS/SVCB DNS record handling including ECH, port SvcParams,
-/// multiple ServiceInfo records, and SVC1 target name resolution.
+#![allow(clippy::disallowed_methods, reason = "tests may use Instant::now")]
+
+/// Tests for HTTPS/SVCB DNS record handling including ECH, port `SvcParams`,
+/// multiple `ServiceInfo` records, and SVC1 target name resolution.
 mod common;
 use common::*;
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use happy_eyeballs::{
     AltSvc, CONNECTION_ATTEMPT_DELAY, ConnectionAttemptHttpVersions, ConnectionResult,
-    DnsRecordType, DnsResult, EchConfig, Endpoint, EndpointTarget, FailureReason, HttpVersion, Id,
-    Input, IpPreference, NetworkConfig, Output, RESOLUTION_DELAY,
+    DnsRecordType, DnsResult, EchConfig, FailureReason, HttpVersion, Id, Input, IpPreference,
+    NetworkConfig, Output,
 };
 
 #[test]
 fn ech_config_propagated_to_endpoint() {
-    let (mut now, mut he) = setup();
+    let (now, mut he) = setup();
 
     // HTTPS arrives with an ECH config and a v6 hint while AAAA and A are
-    // still in-flight. After the resolution delay the hint is used, and the
-    // ECH config must be carried onto the endpoint.
+    // still in-flight. The hint is used right away, and the ECH config must be
+    // carried onto the endpoint.
     expect_initial_dns_queries(&mut he, now);
     he.input(
         Input::DnsResult {
@@ -31,19 +33,8 @@ fn ech_config_propagated_to_endpoint() {
         },
         now,
     );
-    he.expect(out_resolution_delay(), now);
-
-    now += RESOLUTION_DELAY;
     he.expect(
-        Output::AttemptConnection {
-            id: Id::from(3),
-            endpoint: Endpoint {
-                target: EndpointTarget::Address(SocketAddr::new(V6_ADDR.into(), PORT)),
-                http_version: ConnectionAttemptHttpVersions::H3,
-                ech_config: Some(ech_config()),
-            },
-            is_ech_retry: false,
-        },
+        attempt(Id::from(3), V6_ADDR, ConnectionAttemptHttpVersions::H3).ech(),
         now,
     );
 }
@@ -140,13 +131,16 @@ fn hints_kept_as_fallback_on_negative_answer() {
 /// the hint is tried after them as a fallback, rather than the hint being
 /// dropped.
 ///
-/// AAAA resolves to `V6_ADDR`, while the HTTPS record advertises a different v6
-/// hint (`V6_ADDR_2`). Expect the real address first, then the hint.
+/// AAAA resolves to `V6_ADDR`, then the HTTPS record arrives advertising a
+/// different v6 hint (`V6_ADDR_2`). Expect the real address first, then the
+/// hint.
 #[test]
 fn hints_kept_as_fallback_after_address_records() {
     let (mut now, mut he) = setup();
 
     expect_initial_dns_queries(&mut he, now);
+    he.input(in_dns_aaaa_positive(Id::from(1)), now);
+    he.expect(out_resolution_delay(), now);
     he.input(
         Input::DnsResult {
             id: Id::from(0),
@@ -157,10 +151,6 @@ fn hints_kept_as_fallback_after_address_records() {
         },
         now,
     );
-    he.expect(out_resolution_delay(), now);
-
-    // The real AAAA answer arrives with an address distinct from the hint.
-    he.input(in_dns_aaaa_positive(Id::from(1)), now);
 
     // The real address is attempted first.
     he.expect(
@@ -192,14 +182,17 @@ fn hints_kept_as_fallback_after_address_records() {
 /// `already_attempted` check in `connection_attempt`), so the address is not
 /// connected to twice.
 ///
-/// AAAA resolves to `V6_ADDR` and the record's v6 hint is that same `V6_ADDR`.
+/// AAAA resolves to `V6_ADDR`, then the HTTPS record arrives with that same
+/// `V6_ADDR` as its v6 hint.
 /// Only one `V6_ADDR`/H2 attempt is made (the hint copy is skipped), followed
-/// by the origin fallback at H2OrH1.
+/// by the origin fallback at `H2OrH1`.
 #[test]
 fn hint_equal_to_resolved_address_is_not_attempted_twice() {
     let (mut now, mut he) = setup();
 
     expect_initial_dns_queries(&mut he, now);
+    he.input(in_dns_aaaa_positive(Id::from(1)), now);
+    he.expect(out_resolution_delay(), now);
     he.input(
         Input::DnsResult {
             id: Id::from(0),
@@ -210,10 +203,6 @@ fn hint_equal_to_resolved_address_is_not_attempted_twice() {
         },
         now,
     );
-    he.expect(out_resolution_delay(), now);
-
-    // AAAA resolves to the same address as the hint.
-    he.input(in_dns_aaaa_positive(Id::from(1)), now);
 
     // A single V6/H2 attempt: the hint is deduplicated against the resolved
     // address rather than being attempted a second time.
@@ -277,29 +266,17 @@ fn ech_disabled() {
     );
     // HTTPS bucket: V6:H3, but ECH stripped.
     he.expect(
-        Output::AttemptConnection {
-            id: Id::from(3),
-            endpoint: Endpoint {
-                target: EndpointTarget::Address(SocketAddr::new(V6_ADDR.into(), PORT)),
-                http_version: ConnectionAttemptHttpVersions::H3,
-                ech_config: None,
-            },
-            is_ech_retry: false,
-        },
+        attempt(Id::from(3), V6_ADDR, ConnectionAttemptHttpVersions::H3),
         now,
     );
 
     // Origin fallback is NOT skipped despite HTTPS record having ECH.
     he.expect_connection_attempts(
-        [Output::AttemptConnection {
-            id: Id::from(4),
-            endpoint: Endpoint {
-                target: EndpointTarget::Address(SocketAddr::new(V6_ADDR.into(), PORT)),
-                http_version: ConnectionAttemptHttpVersions::H2OrH1,
-                ech_config: None,
-            },
-            is_ech_retry: false,
-        }],
+        [attempt(
+            Id::from(4),
+            V6_ADDR,
+            ConnectionAttemptHttpVersions::H2OrH1,
+        )],
         &mut now,
     );
 }
@@ -322,15 +299,7 @@ fn ech_config_from_https_applies_to_aaaa() {
     he.expect(out_resolution_delay(), now);
     he.input(in_dns_aaaa_positive(Id::from(1)), now);
     he.expect(
-        Output::AttemptConnection {
-            id: Id::from(3),
-            endpoint: Endpoint {
-                target: EndpointTarget::Address(SocketAddr::new(V6_ADDR.into(), PORT)),
-                http_version: ConnectionAttemptHttpVersions::H3,
-                ech_config: Some(ech_config()),
-            },
-            is_ech_retry: false,
-        },
+        attempt(Id::from(3), V6_ADDR, ConnectionAttemptHttpVersions::H3).ech(),
         now,
     );
 }
@@ -340,28 +309,18 @@ fn multiple_target_names() {
     let (now, mut he) = setup();
 
     expect_initial_dns_queries(&mut he, now);
-    // HTTPS response with a different target name
+    // HTTPS response with a different target name and a v6 hint. The hint is
+    // attempted right away, then the target name is queried too.
     he.input(in_dns_https_positive_svc1(Id::from(0)), now);
-    he.expect(out_send_dns_svc1(Id::from(3)), now);
-    // Now we have queries for both "example.com" and "svc1.example.com."
-    // Getting a positive AAAA for the main host
-    he.input(in_dns_aaaa_positive(Id::from(1)), now);
     he.expect(
-        Output::AttemptConnection {
-            id: Id::from(4),
-            endpoint: Endpoint {
-                target: EndpointTarget::Address(SocketAddr::new(V6_ADDR_2.into(), PORT)),
-                http_version: ConnectionAttemptHttpVersions::H3,
-                ech_config: None,
-            },
-            is_ech_retry: false,
-        },
+        attempt(Id::from(3), V6_ADDR_2, ConnectionAttemptHttpVersions::H3),
         now,
     );
+    he.expect(out_send_dns_svc1(Id::from(4)), now);
 }
 
-/// Two HTTPS ServiceInfo records where only the first has ECH config ("partial ECH").
-/// When any ServiceInfo has ECH, those without ECH are skipped.
+/// Two HTTPS `ServiceInfo` records where only the first has ECH config ("partial ECH").
+/// When any `ServiceInfo` has ECH, those without ECH are skipped.
 /// The origin fallback is also skipped.
 ///
 /// ```dns
@@ -369,12 +328,12 @@ fn multiple_target_names() {
 /// test.partial_ech.org  HTTPS  2 svc2.example.com. alpn="h2" port=10443
 /// ```
 ///
-/// HOSTNAME resolves AAAA to V6_ADDR and A to V4_ADDR.
-/// SVC1 resolves A to V4_ADDR_2. SVC2 DNS is never queried (no ECH).
+/// HOSTNAME resolves AAAA to `V6_ADDR` and A to `V4_ADDR`.
+/// SVC1 resolves A to `V4_ADDR_2`. SVC2 DNS is never queried (no ECH).
 ///
-/// Only the ECH-enabled ServiceInfo produces connection attempts:
+/// Only the ECH-enabled `ServiceInfo` produces connection attempts:
 ///
-///   priority-1 bucket (SVC1, port 9443, ech): V4_2:H3 (alpn=h3 only)
+///   priority-1 bucket (SVC1, port 9443, ech): `V4_2:H3` (alpn=h3 only)
 ///   priority-2 bucket (SVC2, port 10443):     skipped (no ECH, not even resolved)
 ///   fallback   bucket (HOSTNAME):             skipped (no ECH)
 #[test]
@@ -419,15 +378,9 @@ fn partial_ech_two_service_infos() {
         now,
     );
     he.expect(
-        Output::AttemptConnection {
-            id: Id::from(5),
-            endpoint: Endpoint {
-                target: EndpointTarget::Address(SocketAddr::new(V4_ADDR_2.into(), SVC1_PORT)),
-                http_version: ConnectionAttemptHttpVersions::H3,
-                ech_config: Some(ech_config()),
-            },
-            is_ech_retry: false,
-        },
+        attempt(Id::from(5), V4_ADDR_2, ConnectionAttemptHttpVersions::H3)
+            .port(SVC1_PORT)
+            .ech(),
         now,
     );
 
@@ -437,7 +390,7 @@ fn partial_ech_two_service_infos() {
     he.expect_idle(now);
 }
 
-/// Both ServiceInfo records have ECH. The origin fallback is still skipped
+/// Both `ServiceInfo` records have ECH. The origin fallback is still skipped
 /// because it has no ECH config.
 ///
 /// ```dns
@@ -445,10 +398,10 @@ fn partial_ech_two_service_infos() {
 /// example.com  HTTPS  2 svc2.example.com. alpn="h2" port=10443 ech="..."
 /// ```
 ///
-/// HOSTNAME resolves AAAA to V6_ADDR and A to V4_ADDR.
-/// SVC1 resolves A to V4_ADDR_2. SVC2 resolves A to V4_ADDR.
+/// HOSTNAME resolves AAAA to `V6_ADDR` and A to `V4_ADDR`.
+/// SVC1 resolves A to `V4_ADDR_2`. SVC2 resolves A to `V4_ADDR`.
 ///
-///   priority-1 bucket (SVC1, port 9443, ech):  V4_2:H3 (alpn=h3 only)
+///   priority-1 bucket (SVC1, port 9443, ech):  `V4_2:H3` (alpn=h3 only)
 ///   priority-2 bucket (SVC2, port 10443, ech): V4:H2 (alpn=h2 only)
 ///   fallback   bucket (HOSTNAME):              skipped (no ECH)
 #[test]
@@ -494,15 +447,9 @@ fn both_service_infos_have_ech_no_origin_fallback() {
         now,
     );
     he.expect(
-        Output::AttemptConnection {
-            id: Id::from(7),
-            endpoint: Endpoint {
-                target: EndpointTarget::Address(SocketAddr::new(V4_ADDR_2.into(), SVC1_PORT)),
-                http_version: ConnectionAttemptHttpVersions::H3,
-                ech_config: Some(ech_config()),
-            },
-            is_ech_retry: false,
-        },
+        attempt(Id::from(7), V4_ADDR_2, ConnectionAttemptHttpVersions::H3)
+            .port(SVC1_PORT)
+            .ech(),
         now,
     );
     he.expect(out_connection_attempt_delay(), now);
@@ -526,15 +473,9 @@ fn both_service_infos_have_ech_no_origin_fallback() {
     he.expect_connection_attempts(
         [
             // priority=2 (SVC2, port 10443, ech, alpn=h2)
-            Output::AttemptConnection {
-                id: Id::from(8),
-                endpoint: Endpoint {
-                    target: EndpointTarget::Address(SocketAddr::new(V4_ADDR.into(), SVC2_PORT)),
-                    http_version: ConnectionAttemptHttpVersions::H2,
-                    ech_config: Some(ech_config()),
-                },
-                is_ech_retry: false,
-            },
+            attempt(Id::from(8), V4_ADDR, ConnectionAttemptHttpVersions::H2)
+                .port(SVC2_PORT)
+                .ech(),
         ],
         &mut now,
     );
@@ -544,7 +485,7 @@ fn both_service_infos_have_ech_no_origin_fallback() {
 /// the priority-1 target is h3-only, the priority-2 target is h2-only. Each
 /// target's resolved addresses must be attempted with that record's own ALPN,
 /// never the union of ALPNs across records. The origin fallback uses the
-/// default H2OrH1.
+/// default `H2OrH1`.
 ///
 /// ```dns
 /// example.com       HTTPS 1 svc1.example.com. alpn="h3"
@@ -555,8 +496,8 @@ fn both_service_infos_have_ech_no_origin_fallback() {
 /// ```
 ///
 /// Expected attempts:
-///   priority-1 bucket (svc1): V6_2:H3   (alpn=h3 only, no H2)
-///   priority-2 bucket (svc2): V6_3:H2   (alpn=h2 only, no H3)
+///   priority-1 bucket (svc1): `V6_2:H3`   (alpn=h3 only, no H2)
+///   priority-2 bucket (svc2): `V6_3:H2`   (alpn=h2 only, no H3)
 ///   fallback   bucket:        V6:H2OrH1 (origin default)
 #[test]
 fn per_record_alpn_not_unioned_across_records() {
@@ -579,7 +520,7 @@ fn per_record_alpn_not_unioned_across_records() {
     he.input(
         Input::DnsResult {
             id: Id::from(3),
-            result: DnsResult::Aaaa(Ok(vec![V6_ADDR_2])),
+            result: DnsResult::Aaaa(Ok(vec![V6_ADDR_2.into()])),
             stale: false,
         },
         now,
@@ -605,7 +546,7 @@ fn per_record_alpn_not_unioned_across_records() {
     he.input(
         Input::DnsResult {
             id: Id::from(5),
-            result: DnsResult::Aaaa(Ok(vec![V6_ADDR_3])),
+            result: DnsResult::Aaaa(Ok(vec![V6_ADDR_3.into()])),
             stale: false,
         },
         now,
@@ -641,7 +582,7 @@ fn per_record_alpn_not_unioned_across_records() {
     );
 }
 
-/// A ServiceMode record with no ALPN carries no usable protocol. Assembling the
+/// A `ServiceMode` record with no ALPN carries no usable protocol. Assembling the
 /// SVCB ALPN set -- including adding the scheme default ("http/1.1") when no
 /// "alpn" is present -- is the caller's responsibility per RFC 9460 Section
 /// 7.1.1, so such a record contributes no endpoints here, and in particular it
@@ -657,7 +598,7 @@ fn per_record_alpn_not_unioned_across_records() {
 /// ```
 ///
 /// Expected attempts:
-///   priority-1 bucket (svc1): V6_2:H3   (alpn=h3)
+///   priority-1 bucket (svc1): `V6_2:H3`   (alpn=h3)
 ///   priority-2 bucket (svc2): none      (no alpn -> no usable protocol)
 ///   fallback   bucket:        V6:H2OrH1 (origin default)
 #[test]
@@ -681,7 +622,7 @@ fn record_without_alpn_contributes_no_endpoints() {
     he.input(
         Input::DnsResult {
             id: Id::from(3),
-            result: DnsResult::Aaaa(Ok(vec![V6_ADDR_2])),
+            result: DnsResult::Aaaa(Ok(vec![V6_ADDR_2.into()])),
             stale: false,
         },
         now,
@@ -707,7 +648,7 @@ fn record_without_alpn_contributes_no_endpoints() {
     he.input(
         Input::DnsResult {
             id: Id::from(5),
-            result: DnsResult::Aaaa(Ok(vec![V6_ADDR_3])),
+            result: DnsResult::Aaaa(Ok(vec![V6_ADDR_3.into()])),
             stale: false,
         },
         now,
@@ -741,10 +682,10 @@ fn record_without_alpn_contributes_no_endpoints() {
 /// ```
 /// Alt-svc: h3 on port 8443
 ///
-/// HOSTNAME resolves AAAA to V6_ADDR and A to V4_ADDR.
-/// SVC1 resolves A to V4_ADDR_2.
+/// HOSTNAME resolves AAAA to `V6_ADDR` and A to `V4_ADDR`.
+/// SVC1 resolves A to `V4_ADDR_2`.
 ///
-///   priority-1 bucket (SVC1, port 9443, ech): V4_2:H3 (alpn=h3 only)
+///   priority-1 bucket (SVC1, port 9443, ech): `V4_2:H3` (alpn=h3 only)
 ///   priority-2 bucket (SVC2, port 10443):     skipped (no ECH, not resolved)
 ///   alt-svc    bucket (port 8443):            skipped (no ECH)
 ///   fallback   bucket (HOSTNAME, port 443):   skipped (no ECH)
@@ -798,15 +739,9 @@ fn partial_ech_with_alt_svc() {
         now,
     );
     he.expect(
-        Output::AttemptConnection {
-            id: Id::from(5),
-            endpoint: Endpoint {
-                target: EndpointTarget::Address(SocketAddr::new(V4_ADDR_2.into(), SVC1_PORT)),
-                http_version: ConnectionAttemptHttpVersions::H3,
-                ech_config: Some(ech_config()),
-            },
-            is_ech_retry: false,
-        },
+        attempt(Id::from(5), V4_ADDR_2, ConnectionAttemptHttpVersions::H3)
+            .port(SVC1_PORT)
+            .ech(),
         now,
     );
 
@@ -820,11 +755,11 @@ mod https_port_svcparam_overrides_port_for {
     use super::*;
 
     fn check(ipv4_hints: Vec<Ipv4Addr>) {
-        let (mut now, mut he) = setup(); // constructed with PORT (443)
+        let (now, mut he) = setup(); // constructed with PORT (443)
 
         // HTTPS arrives with port=8443 while AAAA and A are still in-flight.
-        // After the resolution delay the hint is used; the connection attempt
-        // must use 8443, not the authority port 443. IPv6 is preferred.
+        // The v6 hint is used right away; the connection attempt must use
+        // 8443, not the authority port 443. IPv6 is preferred.
         expect_initial_dns_queries(&mut he, now);
         he.input(
             Input::DnsResult {
@@ -839,9 +774,6 @@ mod https_port_svcparam_overrides_port_for {
             },
             now,
         );
-        he.expect(out_resolution_delay(), now);
-
-        now += RESOLUTION_DELAY;
         he.expect(out_attempt_v6_h3_custom_port(Id::from(3)), now);
     }
 
@@ -850,7 +782,7 @@ mod https_port_svcparam_overrides_port_for {
         check(vec![]);
     }
 
-    /// HTTPS record with both IPv4 and IPv6 hints and a `port` SvcParam: both
+    /// HTTPS record with both IPv4 and IPv6 hints and a `port` `SvcParam`: both
     /// families use the overridden port.
     #[test]
     fn v4_and_v6_hints() {
@@ -905,15 +837,7 @@ fn https_port_svcparam_applies_but_fallbacks_follow() {
     // Positive AAAA: connection attempt must use port 8443, not 443
     he.input(in_dns_aaaa_positive(Id::from(1)), now);
     he.expect(
-        Output::AttemptConnection {
-            id: Id::from(3),
-            endpoint: Endpoint {
-                target: EndpointTarget::Address(SocketAddr::new(V6_ADDR.into(), CUSTOM_PORT)),
-                http_version: ConnectionAttemptHttpVersions::H3,
-                ech_config: None,
-            },
-            is_ech_retry: false,
-        },
+        attempt(Id::from(3), V6_ADDR, ConnectionAttemptHttpVersions::H3).port(CUSTOM_PORT),
         now,
     );
     he.input(in_dns_a_positive(Id::from(2)), now);
@@ -933,7 +857,7 @@ fn https_port_svcparam_applies_but_fallbacks_follow() {
     );
 }
 
-/// Two HTTPS ServiceInfo records with different priorities and `port` SvcParams.
+/// Two HTTPS `ServiceInfo` records with different priorities and `port` `SvcParams`.
 ///
 /// ```dns
 /// example.com  HTTPS  1 . alpn="h2,h3" port=20007
@@ -954,15 +878,7 @@ fn https_two_service_infos_with_different_ports() {
 
     let attempt =
         |id: u64, addr: IpAddr, port: u16, http_version: ConnectionAttemptHttpVersions| {
-            Output::AttemptConnection {
-                id: Id::from(id),
-                endpoint: Endpoint {
-                    target: EndpointTarget::Address(SocketAddr::new(addr, port)),
-                    http_version,
-                    ech_config: None,
-                },
-                is_ech_retry: false,
-            }
+            out_attempt(Id::from(id), addr, port, http_version)
         };
 
     expect_initial_dns_queries(&mut he, now);
@@ -1066,7 +982,7 @@ fn https_svc1_addresses_trigger_additional_attempts() {
     he.input(
         Input::DnsResult {
             id: Id::from(3),
-            result: DnsResult::Aaaa(Ok(vec![V6_ADDR_2])),
+            result: DnsResult::Aaaa(Ok(vec![V6_ADDR_2.into()])),
             stale: false,
         },
         now,
@@ -1083,15 +999,7 @@ fn https_svc1_addresses_trigger_additional_attempts() {
     he.expect(out_connection_attempt_delay(), now);
 
     let attempt = |id: u64, addr: IpAddr, http_version: ConnectionAttemptHttpVersions| {
-        Output::AttemptConnection {
-            id: Id::from(id),
-            endpoint: Endpoint {
-                target: EndpointTarget::Address(SocketAddr::new(addr, PORT)),
-                http_version,
-                ech_config: None,
-            },
-            is_ech_retry: false,
-        }
+        out_attempt(Id::from(id), addr, PORT, http_version)
     };
 
     // Addresses respect HTTPS record priority: P1 (HOSTNAME, priority=1) endpoints
@@ -1228,7 +1136,7 @@ fn https_port_takes_precedence_over_alt_svc_port() {
 /// ```
 ///
 /// Expected connection attempts:
-///   SVC1 bucket (priority 1): V6_ADDR_2:H3, V4_ADDR_2:H3
+///   SVC1 bucket (priority 1): `V6_ADDR_2:H3`, `V4_ADDR_2:H3`
 ///   fallback bucket (origin): V6:H2OrH1,    V4:H2OrH1
 ///
 /// <https://github.com/mozilla/happy-eyeballs/issues/10>
@@ -1253,21 +1161,13 @@ fn target_name_redirect_addresses_used_in_connection_attempts() {
     he.input(
         Input::DnsResult {
             id: Id::from(3),
-            result: DnsResult::Aaaa(Ok(vec![V6_ADDR_2])),
+            result: DnsResult::Aaaa(Ok(vec![V6_ADDR_2.into()])),
             stale: false,
         },
         now,
     );
     he.expect(
-        Output::AttemptConnection {
-            id: Id::from(5),
-            endpoint: Endpoint {
-                target: EndpointTarget::Address(SocketAddr::new(V6_ADDR_2.into(), PORT)),
-                http_version: ConnectionAttemptHttpVersions::H3,
-                ech_config: None,
-            },
-            is_ech_retry: false,
-        },
+        attempt(Id::from(5), V6_ADDR_2, ConnectionAttemptHttpVersions::H3),
         now,
     );
     he.expect(out_connection_attempt_delay(), now);
@@ -1291,15 +1191,7 @@ fn target_name_redirect_addresses_used_in_connection_attempts() {
     he.expect_connection_attempts(
         [
             // SVC1 bucket (priority 1)
-            Output::AttemptConnection {
-                id: Id::from(6),
-                endpoint: Endpoint {
-                    target: EndpointTarget::Address(SocketAddr::new(V4_ADDR_2.into(), PORT)),
-                    http_version: ConnectionAttemptHttpVersions::H3,
-                    ech_config: None,
-                },
-                is_ech_retry: false,
-            },
+            attempt(Id::from(6), V4_ADDR_2, ConnectionAttemptHttpVersions::H3),
             // fallback bucket (origin)
             out_attempt_v6_h1_h2(Id::from(7)),
             out_attempt_v4_h1_h2(Id::from(8)),
@@ -1310,7 +1202,7 @@ fn target_name_redirect_addresses_used_in_connection_attempts() {
 
 /// HTTPS record with `alpn="h3"` and `port=8443`. The HTTPS bucket should use
 /// H3 at port 8443, but the fallback bucket (origin domain, authority port)
-/// must use the default HTTP versions (H2OrH1), not H3 which came from the
+/// must use the default HTTP versions (`H2OrH1`), not H3 which came from the
 /// HTTPS record.
 ///
 /// ```dns
@@ -1355,7 +1247,7 @@ fn https_fallback_uses_default_http_versions() {
 /// Setup:
 ///   HTTPS record with ECH config, AAAA positive.
 ///   First connection attempt uses original ECH config.
-///   Server rejects ECH and provides retry_configs.
+///   Server rejects ECH and provides `retry_configs`.
 ///   State machine emits a new attempt with updated ECH config.
 #[test]
 fn ech_retry_same_endpoint() {
@@ -1378,15 +1270,7 @@ fn ech_retry_same_endpoint() {
     he.input(in_dns_aaaa_positive(Id::from(1)), now);
     // First connection attempt with original ECH config.
     he.expect(
-        Output::AttemptConnection {
-            id: Id::from(3),
-            endpoint: Endpoint {
-                target: EndpointTarget::Address(SocketAddr::new(V6_ADDR.into(), PORT)),
-                http_version: ConnectionAttemptHttpVersions::H2,
-                ech_config: Some(ech_config()),
-            },
-            is_ech_retry: false,
-        },
+        attempt(Id::from(3), V6_ADDR, ConnectionAttemptHttpVersions::H2).ech(),
         now,
     );
     he.expect(out_connection_attempt_delay(), now);
@@ -1402,20 +1286,14 @@ fn ech_retry_same_endpoint() {
     // immediately (no delay — this is a server-initiated retry,
     // not a new candidate).
     he.expect(
-        Output::AttemptConnection {
-            id: Id::from(4),
-            endpoint: Endpoint {
-                target: EndpointTarget::Address(SocketAddr::new(V6_ADDR.into(), PORT)),
-                http_version: ConnectionAttemptHttpVersions::H2,
-                ech_config: Some(new_ech_config.clone()),
-            },
-            is_ech_retry: true,
-        },
+        attempt(Id::from(4), V6_ADDR, ConnectionAttemptHttpVersions::H2)
+            .ech_with(new_ech_config)
+            .ech_retry(),
         now,
     );
 }
 
-/// `EchRetry` with an empty `EchConfig` models the SSL_ERROR_ECH_RETRY_WITHOUT_ECH
+/// `EchRetry` with an empty `EchConfig` models the `SSL_ERROR_ECH_RETRY_WITHOUT_ECH`
 /// path on the consumer side (server told us to retry *without* ECH). The state
 /// machine forwards the bytes verbatim, but the retry attempt must still be
 /// flagged `is_ech_retry: true` so consumers can label it.
@@ -1439,15 +1317,7 @@ fn ech_retry_without_ech_sets_flag() {
     he.expect(out_resolution_delay(), now);
     he.input(in_dns_aaaa_positive(Id::from(1)), now);
     he.expect(
-        Output::AttemptConnection {
-            id: Id::from(3),
-            endpoint: Endpoint {
-                target: EndpointTarget::Address(SocketAddr::new(V6_ADDR.into(), PORT)),
-                http_version: ConnectionAttemptHttpVersions::H2,
-                ech_config: Some(ech_config()),
-            },
-            is_ech_retry: false,
-        },
+        attempt(Id::from(3), V6_ADDR, ConnectionAttemptHttpVersions::H2).ech(),
         now,
     );
     he.expect(out_connection_attempt_delay(), now);
@@ -1459,15 +1329,9 @@ fn ech_retry_without_ech_sets_flag() {
         now,
     );
     he.expect(
-        Output::AttemptConnection {
-            id: Id::from(4),
-            endpoint: Endpoint {
-                target: EndpointTarget::Address(SocketAddr::new(V6_ADDR.into(), PORT)),
-                http_version: ConnectionAttemptHttpVersions::H2,
-                ech_config: Some(empty_ech_config.clone()),
-            },
-            is_ech_retry: true,
-        },
+        attempt(Id::from(4), V6_ADDR, ConnectionAttemptHttpVersions::H2)
+            .ech_with(empty_ech_config)
+            .ech_retry(),
         now,
     );
 }
@@ -1500,15 +1364,7 @@ fn ech_retry_no_infinite_loop() {
     he.expect(out_resolution_delay(), now);
     he.input(in_dns_aaaa_positive(Id::from(1)), now);
     he.expect(
-        Output::AttemptConnection {
-            id: Id::from(3),
-            endpoint: Endpoint {
-                target: EndpointTarget::Address(SocketAddr::new(V6_ADDR.into(), PORT)),
-                http_version: ConnectionAttemptHttpVersions::H2,
-                ech_config: Some(ech_config()),
-            },
-            is_ech_retry: false,
-        },
+        attempt(Id::from(3), V6_ADDR, ConnectionAttemptHttpVersions::H2).ech(),
         now,
     );
     he.expect(out_connection_attempt_delay(), now);
@@ -1521,15 +1377,9 @@ fn ech_retry_no_infinite_loop() {
         now,
     );
     he.expect(
-        Output::AttemptConnection {
-            id: Id::from(4),
-            endpoint: Endpoint {
-                target: EndpointTarget::Address(SocketAddr::new(V6_ADDR.into(), PORT)),
-                http_version: ConnectionAttemptHttpVersions::H2,
-                ech_config: Some(retry_ech_config.clone()),
-            },
-            is_ech_retry: true,
-        },
+        attempt(Id::from(4), V6_ADDR, ConnectionAttemptHttpVersions::H2)
+            .ech_with(retry_ech_config)
+            .ech_retry(),
         now,
     );
     he.expect(out_connection_attempt_delay(), now);
@@ -1547,15 +1397,7 @@ fn ech_retry_no_infinite_loop() {
     // from DNS).
     he.input(in_dns_a_positive(Id::from(2)), now);
     he.expect(
-        Output::AttemptConnection {
-            id: Id::from(5),
-            endpoint: Endpoint {
-                target: EndpointTarget::Address(SocketAddr::new(V4_ADDR.into(), PORT)),
-                http_version: ConnectionAttemptHttpVersions::H2,
-                ech_config: Some(ech_config()),
-            },
-            is_ech_retry: false,
-        },
+        attempt(Id::from(5), V4_ADDR, ConnectionAttemptHttpVersions::H2).ech(),
         now,
     );
 }
@@ -1583,6 +1425,7 @@ fn ech_retry_no_infinite_loop() {
 /// attempt order: the priority-1 pool (`h3pool`), then the priority-2 pool
 /// (`cdn1`), then the origin fallback last.
 #[test]
+#[expect(clippy::too_many_lines, reason = "one end-to-end scenario")]
 fn rfc_multi_cdn_target_names_resolved_and_attempted() {
     const H3POOL: &str = "h3pool.svc1.example.";
     const CDN1: &str = "cdn1.svc1.example.";
@@ -1623,7 +1466,7 @@ fn rfc_multi_cdn_target_names_resolved_and_attempted() {
     he.input(
         Input::DnsResult {
             id: Id::from(3),
-            result: DnsResult::Aaaa(Ok(vec![H3POOL_V6])),
+            result: DnsResult::Aaaa(Ok(vec![H3POOL_V6.into()])),
             stale: false,
         },
         now,
@@ -1649,7 +1492,7 @@ fn rfc_multi_cdn_target_names_resolved_and_attempted() {
     he.input(
         Input::DnsResult {
             id: Id::from(5),
-            result: DnsResult::Aaaa(Ok(vec![CDN1_V6])),
+            result: DnsResult::Aaaa(Ok(vec![CDN1_V6.into()])),
             stale: false,
         },
         now,

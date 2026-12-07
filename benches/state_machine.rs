@@ -15,9 +15,19 @@
 //! The record builders, driver methods and constants are the ones the
 //! integration tests use, shared from `tests/common`.
 
+#![allow(clippy::disallowed_methods, reason = "benchmarks need a starting time")]
+#![allow(
+    clippy::significant_drop_tightening,
+    reason = "criterion_group manages its own temporary values"
+)]
+
 #[path = "../tests/common/mod.rs"]
 mod common;
-use common::*;
+use common::{
+    HOSTNAME, HappyEyeballsExt as _, PORT, SVC1, SVC2, ServiceInfoExt as _, V4_ADDR, V4_ADDR_2,
+    V6_ADDR, V6_ADDR_2, V6_ADDR_3, in_connection_result_ech_retry, in_connection_result_negative,
+    in_connection_result_positive, service_info,
+};
 
 use std::{
     collections::VecDeque,
@@ -31,7 +41,7 @@ use criterion::{
 };
 use happy_eyeballs::{
     AltSvc, DnsRecordType, DnsResult, HappyEyeballs, HttpVersion, HttpVersions, Id, Input,
-    IpPreference, NetworkConfig, Output, ResolutionMode, ServiceInfo,
+    IpPreference, NetworkConfig, Output, ResolutionMode, ScopedIpv6Addr, ServiceInfo,
 };
 
 /// Upper bound on driver iterations, so a scenario can never spin forever
@@ -40,9 +50,11 @@ const MAX_STEPS: usize = 100_000;
 
 /// `count` consecutive IPv6 addresses starting at [`V6_ADDR`]. The tests only
 /// ever need a handful of named addresses; the benchmarks scale the count.
-fn v6_addrs(count: u16) -> Vec<Ipv6Addr> {
+fn v6_addrs(count: u16) -> Vec<ScopedIpv6Addr> {
     let base = u128::from(V6_ADDR);
-    (0..u128::from(count)).map(|n| (base + n).into()).collect()
+    (0..u128::from(count))
+        .map(|n| ScopedIpv6Addr::from(Ipv6Addr::from(base + n)))
+        .collect()
 }
 
 /// `count` consecutive IPv4 addresses starting at [`V4_ADDR`], the IPv4
@@ -72,7 +84,7 @@ struct Scenario {
     /// Answer to every HTTPS (SVCB) query, or `None` to leave it unanswered.
     https: Option<Result<Vec<ServiceInfo>, ()>>,
     /// Answer to every AAAA query.
-    aaaa: Result<Vec<Ipv6Addr>, ()>,
+    aaaa: Result<Vec<ScopedIpv6Addr>, ()>,
     /// Answer to every A query.
     a: Result<Vec<Ipv4Addr>, ()>,
     /// Whether the resolver answers from a stale cache entry when the query
@@ -136,8 +148,8 @@ impl Scenario {
 /// queued and delivered whenever the state machine has nothing left to emit, so
 /// the machine sees them the way a caller's event loop would.
 fn drive(scenario: &Scenario, start: Instant) -> usize {
-    let mut he =
-        HappyEyeballs::new_with_network_config(HOSTNAME, PORT, scenario.config.clone()).unwrap();
+    let mut he = HappyEyeballs::new_with_network_config(HOSTNAME, PORT, scenario.config.clone())
+        .expect("valid host");
     let mut now = start;
     let mut pending: VecDeque<Input> = VecDeque::new();
     let mut attempts = 0;
@@ -192,6 +204,7 @@ fn bench_scenario(group: &mut BenchmarkGroup<'_, WallTime>, id: BenchmarkId, sce
 }
 
 /// The individual connection establishment scenarios.
+#[expect(clippy::too_many_lines, reason = "scenarios are grouped together")]
 fn scenarios(c: &mut Criterion) {
     let mut group = c.benchmark_group("scenario");
     let mut bench = |name: &str, scenario: &Scenario| {
@@ -338,7 +351,7 @@ fn scenarios(c: &mut Criterion) {
         "by_name",
         &Scenario {
             config: NetworkConfig {
-                resolution: ResolutionMode::ByName,
+                resolution: ResolutionMode::Name,
                 ..NetworkConfig::default()
             },
             ..Scenario::default()
@@ -351,7 +364,7 @@ fn scenarios(c: &mut Criterion) {
         "by_name_with_https_rr",
         &Scenario {
             config: NetworkConfig {
-                resolution: ResolutionMode::ByNameWithHttpsRr,
+                resolution: ResolutionMode::NameWithHttpsRr,
                 ..NetworkConfig::default()
             },
             connections: Connections::AllFail,
@@ -398,7 +411,7 @@ fn construction(c: &mut Criterion) {
 
     for host in [HOSTNAME, "192.0.2.1", "[2001:db8::1]"] {
         group.bench_with_input(BenchmarkId::from_parameter(host), host, |b, host| {
-            b.iter(|| HappyEyeballs::new(black_box(host), black_box(PORT)).unwrap());
+            b.iter(|| HappyEyeballs::new(black_box(host), black_box(PORT)).expect("valid host"));
         });
     }
 
