@@ -359,6 +359,58 @@ fn alt_svc_host_ip_literal_of_disabled_family() {
     he.expect_connection_attempts([], &mut now);
 }
 
+/// An alt-svc entry whose HTTP version is disabled never becomes a connection
+/// attempt, so its host is not resolved either.
+#[test]
+fn alt_svc_host_of_disabled_version_is_not_resolved() {
+    const ALT_HOST: &str = "alt.example.com";
+    let config = NetworkConfig {
+        http_versions: HttpVersions {
+            h3: false,
+            ..Default::default()
+        },
+        alt_svc: vec![AltSvc {
+            host: Some(ALT_HOST.to_string()),
+            port: Some(CUSTOM_PORT),
+            http_version: HttpVersion::H3,
+        }],
+        ..NetworkConfig::default()
+    };
+    let (now, mut he) = setup_with_config(config);
+
+    // The origin's three queries and nothing for ALT_HOST.
+    expect_initial_dns_queries(&mut he, now);
+    he.expect_idle(now);
+}
+
+/// An HTTPS record that advertises ECH takes the alt-svc tier out of the race,
+/// since an alt-svc target carries no ECH config of its own. The alt-svc host is
+/// then not resolved either. An alt-svc entry comes from an earlier connection
+/// to the origin, so the origin's HTTPS record is typically cached and answered
+/// before the alt-svc queries would go out.
+#[test]
+fn alt_svc_host_not_resolved_while_ech_restricts_the_race() {
+    const ALT_HOST: &str = "alt.example.com";
+    let config = NetworkConfig {
+        alt_svc: vec![AltSvc {
+            host: Some(ALT_HOST.to_string()),
+            port: Some(CUSTOM_PORT),
+            http_version: HttpVersion::H3,
+        }],
+        ..NetworkConfig::default()
+    };
+    let (now, mut he) = setup_with_config(config);
+
+    expect_initial_dns_queries(&mut he, now);
+    he.input(in_dns_https_positive_ech(Id::from(0)), now);
+
+    // Only the origin's outstanding AAAA/A remain; ALT_HOST is not queried.
+    he.expect(out_resolution_delay(), now);
+    he.input(in_dns_aaaa_positive(Id::from(1)), now);
+    he.input(in_dns_a_positive(Id::from(2)), now);
+    he.expect(out_attempt_v6_h3(Id::from(3)).ech(), now);
+}
+
 /// An IP-literal origin combined with an alt-svc host that is a domain: the
 /// origin IP is attempted immediately while the alt-svc host is resolved in the
 /// background and attempted once its addresses arrive.
