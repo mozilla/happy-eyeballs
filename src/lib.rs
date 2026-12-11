@@ -1441,12 +1441,27 @@ impl HappyEyeballs {
 
     /// A/AAAA queries for alt-svc entries that name a custom host.
     ///
+    /// Only an entry that can still be attempted is resolved, matching what the
+    /// endpoint side accepts: [`Self::alt_svc_endpoints`] drops an entry whose
+    /// HTTP version is disabled, and [`Self::endpoints_to_attempt`] drops the
+    /// whole alt-svc tier once a `ServiceInfo` advertises ECH, because an
+    /// alt-svc target carries no ECH config of its own. Resolving the host of a
+    /// dropped entry hands the resolver a name the server chose and that is
+    /// never connected to, which is what
+    /// [`Self::send_dns_request_for_target_name`] already avoids for the records
+    /// it skips.
+    ///
     /// Alt-svc hosts that are IP literals need no resolution and are skipped.
     fn send_dns_request_for_alt_svc(&mut self) -> Option<Output> {
+        if self.any_ech() {
+            return None;
+        }
+
         let hosts = self
             .network_config
             .alt_svc
             .iter()
+            .filter(|a| !self.network_config.is_http_version_disabled(a.http_version))
             .filter_map(|a| a.host.as_deref())
             .filter(|h| h.parse::<IpAddr>().is_err());
 
