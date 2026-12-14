@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use happy_eyeballs::{
     CONNECTION_ATTEMPT_DELAY, ConnectionAttemptHttpVersions, DnsRecordType, DnsResult,
-    HappyEyeballs, HttpVersions, Id, Input, IpPreference, NetworkConfig, Output, RESOLUTION_DELAY,
+    HappyEyeballs, HttpVersion, HttpVersions, Id, Input, IpPreference, NetworkConfig, Output,
+    RESOLUTION_DELAY,
 };
 
 /// The origin's HTTPS record name when the origin is on [`CUSTOM_PORT`].
@@ -359,6 +360,42 @@ fn https_preferred_family_hints_move_on_without_timeout() {
     expect_initial_dns_queries(&mut he, now);
     he.input(in_dns_https_positive_v6_hints(Id::from(0)), now);
     he.expect(out_attempt_v6_h3(Id::from(3)), now);
+}
+
+/// A hint only stands in for the preferred family answer while its record can
+/// still be connected to. Once any `ServiceInfo` advertises ECH, the records
+/// without it build no endpoints, so their hints are addresses the race never
+/// reaches and they must not end the wait for AAAA.
+///
+/// Scenario: the HTTPS answer carries an ECH record with no hints and a
+/// non-ECH record with a v6 hint, and only A has arrived. The v6 hint belongs
+/// to the skipped record, so wait out the resolution delay for AAAA rather
+/// than racing the single IPv4 address.
+#[test]
+fn skipped_record_hint_is_not_a_preferred_family_answer() {
+    let (now, mut he) = setup();
+
+    expect_initial_dns_queries(&mut he, now);
+    he.input(
+        Input::DnsResult {
+            id: Id::from(0),
+            result: DnsResult::Https(Ok(vec![
+                service_info(1, HOSTNAME, &[HttpVersion::H2]).ech(),
+                service_info(2, HOSTNAME, &[HttpVersion::H2]).ipv6_hints(vec![V6_ADDR_2]),
+            ])),
+            stale: false,
+        },
+        now,
+    );
+    he.input(in_dns_a_positive(Id::from(2)), now);
+    he.expect(out_resolution_delay(), now);
+
+    // The preferred family arrives and is raced first, carrying the ECH config.
+    he.input(in_dns_aaaa_positive(Id::from(1)), now);
+    he.expect(
+        attempt(Id::from(3), V6_ADDR, ConnectionAttemptHttpVersions::H2).ech(),
+        now,
+    );
 }
 
 /// HTTPS IP hints of the non-preferred family count as positive address
