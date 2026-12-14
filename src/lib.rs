@@ -2119,14 +2119,19 @@ impl HappyEyeballs {
     /// Whether a completed HTTPS record carries an IP hint of the preferred
     /// address family.
     fn has_preferred_family_hint(&self) -> bool {
+        let any_ech = self.any_ech();
         let prefer_v6 = self.network_config.prefer_v6();
-        self.completed_service_infos().any(|i| {
-            if prefer_v6 {
-                !i.ipv6_hints.is_empty()
-            } else {
-                !i.ipv4_hints.is_empty()
-            }
-        })
+        self.completed_service_infos()
+            // When any ServiceInfo has ECH, those without it build no endpoints,
+            // so their hints are not addresses this race can reach.
+            .filter(|i| !any_ech || i.ech_config.is_some())
+            .any(|i| {
+                if prefer_v6 {
+                    !i.ipv6_hints.is_empty()
+                } else {
+                    !i.ipv4_hints.is_empty()
+                }
+            })
     }
 
     /// Whether to move on to the connection attempt phase based on a timeout.
