@@ -400,6 +400,18 @@ impl Debug for ServiceInfo {
 }
 
 impl ServiceInfo {
+    /// Whether this record advertises an HTTP version that `network_config`
+    /// enables, i.e. whether it can contribute a connection attempt at all.
+    ///
+    /// [`Self::flatten_into_endpoints`] yields nothing for a record whose ALPN
+    /// set is empty once the disabled versions are removed, so such a record
+    /// stays out of the race whatever addresses arrive for its target name.
+    fn has_usable_http_version(&self, network_config: &NetworkConfig) -> bool {
+        self.alpn_http_versions
+            .iter()
+            .any(|&http_version| !network_config.is_http_version_disabled(http_version))
+    }
+
     fn flatten_into_endpoints(
         &self,
         port: u16,
@@ -1850,8 +1862,13 @@ impl HappyEyeballs {
         if !self.network_config.ech {
             return false;
         }
+        // A record that advertises no enabled HTTP version produces no
+        // endpoints, so its ECH config cannot protect a race it never joins.
+        // Arming the restriction from one leaves nothing to attempt: the
+        // records without ECH, the alt-svc tier and the origin fallback are
+        // all dropped along with it.
         self.completed_service_infos()
-            .any(|i| i.ech_config.is_some())
+            .any(|i| i.ech_config.is_some() && i.has_usable_http_version(&self.network_config))
     }
 
     /// HTTP versions when the host is an IP address (no DNS involved).
