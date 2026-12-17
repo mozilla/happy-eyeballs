@@ -2090,11 +2090,7 @@ impl HappyEyeballs {
         //
         // <https://www.ietf.org/archive/id/draft-ietf-happy-happyeyeballs-v3-02.html#section-4.2.1>
         if self.network_config.wait_for_preferred_address
-            && !self
-                .dns_queries
-                .iter()
-                .filter(|q| q.is_completed())
-                .any(|q| q.record_type == self.network_config.preferred_dns_record_type())
+            && !self.has_preferred_family_answer(hostname)
             && !self.has_preferred_family_hint()
         {
             return false;
@@ -2114,6 +2110,28 @@ impl HappyEyeballs {
         }
 
         true
+    }
+
+    /// Whether an answer for the preferred address family has been received.
+    ///
+    /// The origin's own query settles this whatever it answers, including an
+    /// empty or a negative answer: that is the answer the condition waits for.
+    /// A follow-up query for an HTTPS record's target name (Section 4.2.1) or
+    /// for an alt-svc host asks about a different name, so it only counts when
+    /// it returned addresses, which the race then holds; an empty or negative
+    /// answer for one of those names yields no address and leaves the origin's
+    /// own answer outstanding.
+    fn has_preferred_family_answer(&self, origin: &str) -> bool {
+        let preferred = self.network_config.preferred_dns_record_type();
+        self.dns_queries
+            .iter()
+            .filter(|q| q.record_type == preferred)
+            .any(|q| match &q.state {
+                DnsQueryState::InProgress => false,
+                DnsQueryState::Completed { response, .. } => {
+                    q.target_name.as_str() == origin || response.has_addrs()
+                }
+            })
     }
 
     /// Whether a completed HTTPS record carries an IP hint of the preferred

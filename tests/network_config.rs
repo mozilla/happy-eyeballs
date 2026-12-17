@@ -512,6 +512,53 @@ fn alt_svc_host_resolution_fails() {
     he.expect(Output::Failed(FailureReason::Connection), now);
 }
 
+/// An alt-svc host is server-chosen, and a negative answer for its AAAA says
+/// nothing about whether the origin has an IPv6 address. It must not stand in
+/// for the origin's own preferred-family answer, which is what the move-on
+/// condition waits for.
+#[test]
+fn alt_svc_host_negative_aaaa_keeps_preferred_family_wait() {
+    const ALT_HOST: &str = "alt.example.com";
+    let config = NetworkConfig {
+        alt_svc: vec![AltSvc {
+            host: Some(ALT_HOST.to_string()),
+            port: Some(CUSTOM_PORT),
+            http_version: HttpVersion::H3,
+        }],
+        ..NetworkConfig::default()
+    };
+    let (now, mut he) = setup_with_config(config);
+
+    // Origin queries (ids 0-2), then the alt-svc host's AAAA/A queries (ids 3-4).
+    expect_initial_dns_queries(&mut he, now);
+    he.expect(
+        out_send_dns(Id::from(3), ALT_HOST, DnsRecordType::Aaaa),
+        now,
+    );
+    he.expect(out_send_dns(Id::from(4), ALT_HOST, DnsRecordType::A), now);
+    he.expect_idle(now);
+
+    // The origin's A answer arrives; its AAAA is still outstanding.
+    he.input(in_dns_a_positive(Id::from(2)), now);
+    he.input(in_dns_https_negative(Id::from(0)), now);
+    he.expect(out_resolution_delay(), now);
+
+    // The alt-svc host has no IPv6 address, so the race still holds none.
+    he.input(
+        Input::DnsResult {
+            id: Id::from(3),
+            result: DnsResult::Aaaa(Err(())),
+            stale: false,
+        },
+        now,
+    );
+    he.expect(out_resolution_delay(), now);
+
+    // The origin's own AAAA answer ends the wait, and IPv6 leads the race.
+    he.input(in_dns_aaaa_positive(Id::from(1)), now);
+    he.expect(out_attempt_v6_h1_h2(Id::from(5)), now);
+}
+
 /// Custom resolution and connection attempt delays should be respected by
 /// the state machine instead of the default constants.
 #[test]
