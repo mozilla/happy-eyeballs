@@ -1123,6 +1123,45 @@ fn https_port_takes_precedence_over_alt_svc_port() {
     );
 }
 
+/// An HTTPS record's target name is peer-chosen, and an empty AAAA answer for it
+/// yields no address and says nothing about whether the origin has an IPv6
+/// address. Unlike the positive answer in
+/// [`target_name_redirect_addresses_used_in_connection_attempts`], it must not
+/// stand in for the origin's own preferred-family answer.
+#[test]
+fn target_name_empty_aaaa_keeps_preferred_family_wait() {
+    let (now, mut he) = setup();
+
+    expect_initial_dns_queries(&mut he, now);
+    // HTTPS redirects to SVC1 and carries no IP hints.
+    he.input(
+        Input::DnsResult {
+            id: Id::from(0),
+            result: DnsResult::Https(Ok(vec![service_info(1, SVC1, &[HttpVersion::H3])])),
+            stale: false,
+        },
+        now,
+    );
+    // The origin's A answer arrives; its AAAA is still outstanding.
+    he.input(in_dns_a_positive(Id::from(2)), now);
+    expect_svc1_dns_queries(&mut he, now);
+
+    // SVC1 has no IPv6 address, so the race still holds none.
+    he.input(
+        Input::DnsResult {
+            id: Id::from(3),
+            result: DnsResult::Aaaa(Ok(vec![])),
+            stale: false,
+        },
+        now,
+    );
+    he.expect(out_resolution_delay(), now);
+
+    // The origin's own AAAA answer ends the wait, and IPv6 leads the race.
+    he.input(in_dns_aaaa_positive(Id::from(1)), now);
+    he.expect(out_attempt_v6_h1_h2(Id::from(5)), now);
+}
+
 /// HTTPS record redirects to a different target name (no IP hints). Addresses
 /// resolved for that target name are used in connection attempts, with higher
 /// priority than the origin fallback.
