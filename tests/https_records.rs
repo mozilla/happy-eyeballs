@@ -9,8 +9,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use happy_eyeballs::{
     AltSvc, CONNECTION_ATTEMPT_DELAY, ConnectionAttemptHttpVersions, ConnectionResult,
-    DnsRecordType, DnsResult, EchConfig, FailureReason, HttpVersion, Id, Input, IpPreference,
-    NetworkConfig, Output,
+    DnsRecordType, DnsResult, EchConfig, FailureReason, HttpVersion, HttpVersions, Id, Input,
+    IpPreference, NetworkConfig, Output,
 };
 
 #[test]
@@ -671,6 +671,65 @@ fn record_without_alpn_contributes_no_endpoints() {
     // svc2 has no ALPN, so it produces no endpoints (its resolved V6_ADDR_3 is
     // never attempted). Only svc1's H3 attempt and the origin fallback remain.
     he.expect_connection_attempts([out_attempt_v6_h1_h2(Id::from(8))], &mut now);
+}
+
+/// A record whose `alpn` lists only a disabled HTTP version contributes no
+/// endpoint, so its ECH config must not restrict the race to ECH endpoints.
+///
+/// ```dns
+/// example.com  HTTPS  1 example.com. alpn="h3"           ech="..."
+/// example.com  HTTPS  2 example.com. alpn="h2,http/1.1"
+/// ```
+///
+/// With H3 disabled the priority-1 record is unusable, leaving the priority-2
+/// record and the origin fallback to run the race.
+#[test]
+fn ech_record_with_only_disabled_alpn_keeps_other_endpoints() {
+    let (now, mut he) = setup_with_config(NetworkConfig {
+        http_versions: HttpVersions {
+            h1: true,
+            h2: true,
+            h3: false,
+        },
+        ..NetworkConfig::default()
+    });
+
+    expect_initial_dns_queries(&mut he, now);
+    he.input(
+        Input::DnsResult {
+            id: Id::from(0),
+            result: DnsResult::Https(Ok(vec![
+                service_info(1, HOSTNAME, &[HttpVersion::H3]).ech(),
+                service_info(2, HOSTNAME, &[HttpVersion::H2, HttpVersion::H1]),
+            ])),
+            stale: false,
+        },
+        now,
+    );
+    he.expect(out_resolution_delay(), now);
+    he.input(in_dns_aaaa_positive(Id::from(1)), now);
+    he.expect(out_attempt_v6_h1_h2(Id::from(3)), now);
+}
+
+/// Same for a record that carries ECH and no `alpn` at all, which is unusable
+/// for the reason pinned by `record_without_alpn_contributes_no_endpoints`: the
+/// origin fallback stays available.
+#[test]
+fn ech_record_without_alpn_keeps_origin_fallback() {
+    let (now, mut he) = setup();
+
+    expect_initial_dns_queries(&mut he, now);
+    he.input(
+        Input::DnsResult {
+            id: Id::from(0),
+            result: DnsResult::Https(Ok(vec![service_info(1, HOSTNAME, &[]).ech()])),
+            stale: false,
+        },
+        now,
+    );
+    he.expect(out_resolution_delay(), now);
+    he.input(in_dns_aaaa_positive(Id::from(1)), now);
+    he.expect(out_attempt_v6_h1_h2(Id::from(3)), now);
 }
 
 /// Partial ECH with an alt-svc record on the origin. Both alt-svc and origin
