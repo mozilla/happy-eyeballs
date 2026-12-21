@@ -10,8 +10,9 @@ use common::*;
 use std::{num::NonZeroU32, time::Instant};
 
 use happy_eyeballs::{
-    AltSvc, CONNECTION_ATTEMPT_DELAY, ConnectionAttemptHttpVersions, DnsResult, FailureReason,
-    HappyEyeballs, HttpVersion, HttpVersions, Id, Input, NetworkConfig, Output, RESOLUTION_DELAY,
+    AltSvc, CONNECTION_ATTEMPT_DELAY, ConnectionAttemptHttpVersions, DnsRecordType, DnsResult,
+    FailureReason, HappyEyeballs, HttpVersion, HttpVersions, Id, Input, NetworkConfig, Output,
+    RESOLUTION_DELAY,
 };
 
 fn optimistic_config() -> NetworkConfig {
@@ -284,4 +285,51 @@ fn https_record_during_optimistic_attempt_no_ech() {
 #[test]
 fn https_record_during_optimistic_attempt_ech() {
     https_record_during_optimistic_attempt(in_dns_https_positive_ech, true);
+}
+
+/// Without IPv6 addresses, the optimistic attempt uses IPv4.
+#[test]
+fn falls_back_to_v4() {
+    let now = Instant::now();
+    let mut he =
+        HappyEyeballs::new_with_network_config(HOSTNAME, PORT, optimistic_config()).unwrap();
+
+    expect_initial_dns_queries(&mut he, now);
+    he.input(in_dns_https_negative(Id::from(0)), now);
+    he.input(in_dns_aaaa_empty(Id::from(1)), now);
+    he.input(in_dns_a_positive(Id::from(2)), now);
+    he.expect(out_attempt_v4_h3(Id::from(3)).optimistic(), now);
+    he.expect(out_attempt_v4_h1_h2(Id::from(4)), now);
+    he.expect(out_connection_attempt_delay(), now);
+}
+
+/// A stale HTTPS record counts as a signal, even while it is revalidated.
+#[test]
+fn not_with_stale_https_record() {
+    let mut now = Instant::now();
+    let mut he =
+        HappyEyeballs::new_with_network_config(HOSTNAME, PORT, optimistic_config()).unwrap();
+
+    expect_initial_dns_queries(&mut he, now);
+    he.input(in_dns_https_stale_v6_hints(Id::from(0)), now);
+    he.expect(out_attempt_v6_h3(Id::from(3)), now);
+    he.expect(
+        out_send_dns_refresh(Id::from(4), HOSTNAME, DnsRecordType::Https),
+        now,
+    );
+    he.input(in_dns_aaaa_positive(Id::from(1)), now);
+    he.input(in_dns_a_positive(Id::from(2)), now);
+
+    // The revalidation query is never answered.
+    for _ in 0..4 {
+        while let Some(output) = he.process_output(now) {
+            if let Output::AttemptConnection { optimistic, .. } = output {
+                assert!(!optimistic);
+            }
+            if matches!(output, Output::Timer { .. }) {
+                break;
+            }
+        }
+        now += CONNECTION_ATTEMPT_DELAY;
+    }
 }

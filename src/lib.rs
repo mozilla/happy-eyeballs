@@ -1732,7 +1732,7 @@ impl HappyEyeballs {
         let endpoint = self.optimistic_endpoint()?;
 
         let id = self.id_generator.next_id();
-        debug!(
+        trace!(
             "target={} optimistic HTTP/3 attempt {id:?} to {endpoint:?}",
             self.host
         );
