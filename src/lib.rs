@@ -715,6 +715,25 @@ pub struct AltSvc {
     pub http_version: HttpVersion,
 }
 
+/// The address an [`AltSvc::host`] denotes, or [`None`] when it names a domain.
+///
+/// An alt-svc host is a `uri-host`, the alternative's authority as RFC 7838
+/// writes it, so an IPv6 address arrives bracketed (`[2001:db8::1]`) per
+/// [RFC 3986 Section 3.2.2]. `IpAddr`'s parser does not accept that form, so
+/// take the brackets off first. The origin host is the same kind of string and
+/// `url::Host` already parses it this way.
+///
+/// [RFC 3986 Section 3.2.2]: https://www.rfc-editor.org/rfc/rfc3986#section-3.2.2
+fn alt_svc_host_addr(host: &str) -> Option<IpAddr> {
+    host.strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .map_or_else(
+            || host.parse::<IpAddr>().ok(),
+            // Brackets enclose an IPv6 address only.
+            |inner| inner.parse::<Ipv6Addr>().ok().map(IpAddr::V6),
+        )
+}
+
 // TODO: Should we make HappyEyeballs proxy aware? E.g. should it know that the
 // proxy is resolving the domain? Should it still trigger an HTTP RR lookup to
 // see whether the remote supports HTTP/3? Should it first do MASQUE connect-udp
@@ -1448,7 +1467,7 @@ impl HappyEyeballs {
             .alt_svc
             .iter()
             .filter_map(|a| a.host.as_deref())
-            .filter(|h| h.parse::<IpAddr>().is_err());
+            .filter(|h| alt_svc_host_addr(h).is_none());
 
         let (target_name, record_type) = hosts
             .flat_map(|h| {
@@ -1991,8 +2010,8 @@ impl HappyEyeballs {
         alt_svc.host.as_ref().map_or_else(
             || self.origin_host_str().map(ToString::to_string),
             |host| {
-                host.parse::<IpAddr>()
-                    .is_err()
+                alt_svc_host_addr(host)
+                    .is_none()
                     .then(|| host.trim_end_matches('.').to_string())
             },
         )
@@ -2004,12 +2023,12 @@ impl HappyEyeballs {
         alt_svc.host.as_ref().map_or_else(
             || self.origin_addrs(),
             // An alt-svc host is a raw string that may be an IP literal.
-            |host| match host.parse::<IpAddr>() {
-                Ok(ip) if self.network_config.ip.allows(ip) => vec![ip.into()],
+            |host| match alt_svc_host_addr(host) {
+                Some(ip) if self.network_config.ip.allows(ip) => vec![ip.into()],
                 // A literal of the address family disabled on a single-stack
                 // network, for which a domain would not be resolved either.
-                Ok(_) => Vec::new(),
-                Err(_) => self.dns_resolved_addrs(host),
+                Some(_) => Vec::new(),
+                None => self.dns_resolved_addrs(host),
             },
         )
     }
