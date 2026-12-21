@@ -359,6 +359,91 @@ fn alt_svc_host_ip_literal_of_disabled_family() {
     he.expect_connection_attempts([], &mut now);
 }
 
+/// An IPv6 alt-svc host arrives bracketed, the shape RFC 3986 gives a
+/// `uri-host`. It is an IP literal like the unbracketed form: no DNS query is
+/// issued for it and it is attempted directly at the alt-svc port.
+#[test]
+fn alt_svc_host_bracketed_ip_literal() {
+    let config = NetworkConfig {
+        alt_svc: vec![AltSvc {
+            host: Some(format!("[{V6_ADDR_2}]")),
+            port: Some(CUSTOM_PORT),
+            http_version: HttpVersion::H3,
+        }],
+        ..NetworkConfig::default()
+    };
+    let (mut now, mut he) = setup_with_config(config);
+
+    // No extra DNS query is issued for the bracketed IP-literal alt-svc host.
+    expect_initial_dns_queries(&mut he, now);
+    he.expect_idle(now);
+
+    he.input(in_dns_aaaa_positive(Id::from(1)), now);
+    he.expect(out_resolution_delay(), now);
+    he.input(in_dns_a_positive(Id::from(2)), now);
+    he.expect(out_resolution_delay(), now);
+    he.input(in_dns_https_negative(Id::from(0)), now);
+
+    // Alt-svc host (the bracketed IP literal) first, then origin fallback.
+    he.expect(
+        out_attempt(
+            Id::from(3),
+            V6_ADDR_2.into(),
+            CUSTOM_PORT,
+            ConnectionAttemptHttpVersions::H3,
+        ),
+        now,
+    );
+    he.expect(out_connection_attempt_delay(), now);
+
+    he.expect_connection_attempts(
+        [
+            out_attempt(
+                Id::from(4),
+                V6_ADDR.into(),
+                PORT,
+                ConnectionAttemptHttpVersions::H2OrH1,
+            ),
+            out_attempt(
+                Id::from(5),
+                V4_ADDR.into(),
+                PORT,
+                ConnectionAttemptHttpVersions::H2OrH1,
+            ),
+        ],
+        &mut now,
+    );
+}
+
+/// On a single-stack network, a bracketed IPv6 alt-svc host is dropped like any
+/// other literal of the disabled address family, rather than resolved as though
+/// it were a hostname.
+#[test]
+fn alt_svc_host_bracketed_ip_literal_of_disabled_family() {
+    let config = NetworkConfig {
+        ip: IpPreference::Ipv4Only,
+        alt_svc: vec![AltSvc {
+            host: Some(format!("[{V6_ADDR_2}]")),
+            port: Some(CUSTOM_PORT),
+            http_version: HttpVersion::H3,
+        }],
+        ..NetworkConfig::default()
+    };
+    let (mut now, mut he) = setup_with_config(config);
+
+    he.expect(out_send_dns_https(Id::from(0)), now);
+    he.expect(out_send_dns_a(Id::from(1)), now);
+    he.expect_idle(now);
+
+    he.input(in_dns_a_positive(Id::from(1)), now);
+    he.expect(out_resolution_delay(), now);
+    he.input(in_dns_https_negative(Id::from(0)), now);
+
+    he.expect(out_attempt_v4_h1_h2(Id::from(2)), now);
+    he.expect(out_connection_attempt_delay(), now);
+    he.expect_connection_attempts([], &mut now);
+}
+
 /// An IP-literal origin combined with an alt-svc host that is a domain: the
 /// origin IP is attempted immediately while the alt-svc host is resolved in the
 /// background and attempted once its addresses arrive.

@@ -167,6 +167,45 @@ fn by_name_attempts_alt_svc_by_name_over_h3() {
     );
 }
 
+/// A bracketed IPv6 alt-svc host is an IP literal, so even in a by-name mode it
+/// takes the address path rather than becoming a connect name: it needs no
+/// resolution, and that path is where the `IpPreference` filter is applied.
+#[test]
+fn by_name_alt_svc_bracketed_ip_literal_is_not_a_connect_name() {
+    use happy_eyeballs::{AltSvc, HttpVersion};
+
+    let mut now = Instant::now();
+    let config = NetworkConfig {
+        resolution: ResolutionMode::Name,
+        alt_svc: vec![AltSvc {
+            host: Some(format!("[{V6_ADDR_2}]")),
+            port: Some(CUSTOM_PORT),
+            http_version: HttpVersion::H3,
+        }],
+        ..NetworkConfig::default()
+    };
+    let mut he = HappyEyeballs::new_with_network_config(HOSTNAME, PORT, config).unwrap();
+
+    he.expect(
+        out_attempt(
+            Id::from(0),
+            V6_ADDR_2.into(),
+            CUSTOM_PORT,
+            ConnectionAttemptHttpVersions::H3,
+        ),
+        now,
+    );
+    he.expect(out_connection_attempt_delay(), now);
+
+    he.expect_connection_attempts(
+        [out_attempt_by_name(
+            Id::from(1),
+            ConnectionAttemptHttpVersions::H2OrH1,
+        )],
+        &mut now,
+    );
+}
+
 /// `NameWithHttpsRr` sends exactly one DNS query, the origin HTTPS record, and
 /// never an A or AAAA query. Before the answer arrives it emits nothing else:
 /// it waits for the HTTPS answer rather than racing addresses.
